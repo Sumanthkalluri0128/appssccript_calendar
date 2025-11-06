@@ -1,0 +1,435 @@
+/**
+ * === Google Calendar → Google Sheets → Interactive Dashboard ===
+ * Version 4.6.1 (with pagination + sync fix)
+ *
+ * - Fixed blank page after Sync
+ * - Added Pagination (50 events per page)
+ */
+
+const SPREADSHEET_ID = "1nKtlExU6u8v5e0KgIM3FfGliJi1y1S07ZF0hHzbE-pc";
+const EVENTS_SHEET_ID = 0;
+const STATUS_SHEET_NAME = "StatusDB";
+
+const KEYWORDS = [
+  "expire", "expired", "expiry", "renewal", "renew",
+  "password", "expiring", "cert", "certificate", "certs"
+];
+
+/**
+ * === SYNC CALENDAR EVENTS ===
+ */
+function syncCalendarEvents() {
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+  const sheet = ss.getSheets().find(s => s.getSheetId() === EVENTS_SHEET_ID);
+  if (!sheet) throw new Error("❌ Sheet not found. Verify Sheet ID.");
+
+  sheet.clearContents();
+  sheet.appendRow(["Title", "StartISO", "EndISO", "Organizer", "Description", "Link"]);
+
+  const now = new Date();
+  const past = new Date(); past.setMonth(now.getMonth() - 1);
+  const future = new Date(); future.setMonth(now.getMonth() + 3);
+
+  const calendar = CalendarApp.getDefaultCalendar();
+  const calendarId = calendar.getId();
+  const events = calendar.getEvents(past, future);
+  const uniqueMap = new Map();
+
+  events.forEach(e => {
+    const rawId = e.getId ? e.getId() : "";
+    if (!rawId) return;
+
+    const cleanId = rawId.split("@")[0];
+    const start = e.getStartTime();
+    const end = e.getEndTime();
+
+    if (!uniqueMap.has(cleanId)) {
+      uniqueMap.set(cleanId, {
+        title: e.getTitle(),
+        startISO: start ? start.toISOString() : "",
+        endISO: end ? end.toISOString() : "",
+        organizer: e.getCreators()?.[0] || "",
+        description: e.getDescription() || "",
+        link: tryGetEventLink(calendarId, rawId)
+      });
+    } else {
+      const ex = uniqueMap.get(cleanId);
+      if (start && (!ex.startISO || new Date(start) < new Date(ex.startISO))) ex.startISO = start.toISOString();
+      if (end && (!ex.endISO || new Date(end) > new Date(ex.endISO))) ex.endISO = end.toISOString();
+    }
+  });
+
+  const deduped = Array.from(uniqueMap.values());
+  deduped.forEach(e => {
+    sheet.appendRow([e.title, e.startISO, e.endISO, e.organizer, e.description, e.link]);
+  });
+
+  return deduped.length;
+}
+
+function tryGetEventLink(calendarId, rawEventId) {
+  try {
+    const apiEv = Calendar.Events.get(calendarId, rawEventId);
+    if (apiEv && apiEv.htmlLink) return apiEv.htmlLink;
+  } catch (err) {
+    const shortId = rawEventId.split("@")[0];
+    try {
+      const apiEv2 = Calendar.Events.get(calendarId, shortId);
+      if (apiEv2 && apiEv2.htmlLink) return apiEv2.htmlLink;
+    } catch {}
+  }
+  return buildGoogleEventUrl(rawEventId.split("@")[0]);
+}
+
+function buildGoogleEventUrl(eventId) {
+  const calendarId = CalendarApp.getDefaultCalendar().getId();
+  const combined = `${eventId}@google.com ${calendarId}`;
+  const encoded = Utilities.base64EncodeWebSafe(combined).replace(/=+$/, "");
+  return `https://calendar.google.com/calendar/event?eid=${encoded}`;
+}
+
+/**
+ * === STATUS / COMMENTS DB ===
+ */
+function getStatusDB() {
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+  let sheet = ss.getSheetByName(STATUS_SHEET_NAME);
+  if (!sheet) {
+    sheet = ss.insertSheet(STATUS_SHEET_NAME);
+    sheet.appendRow(["Title", "StartISO", "EndISO", "Status", "Comment"]);
+  }
+  return sheet;
+}
+
+function saveStatusComment(title, startISO, endISO, status, comment) {
+  const sheet = getStatusDB();
+  const rows = sheet.getDataRange().getValues();
+  const key = `${title}|${startISO}|${endISO}`;
+  let found = false;
+
+  for (let i = 1; i < rows.length; i++) {
+    const [t, s, e] = rows[i];
+    const rowKey = `${t}|${s}|${e}`;
+    if (rowKey === key) {
+      sheet.getRange(i + 1, 4).setValue(status);
+      sheet.getRange(i + 1, 5).setValue(comment);
+      found = true;
+      break;
+    }
+  }
+
+  if (!found) sheet.appendRow([title, startISO, endISO, status, comment]);
+  return true;
+}
+
+/**
+ * === KEYWORD DETECTION ===
+ */
+function hasKeywordInEvent(title, description) {
+  const combined = `${title || ""} ${description || ""}`.toLowerCase().replace(/[^a-z0-9]/g, " ");
+  return KEYWORDS.some(k => combined.includes(k.toLowerCase()));
+}
+
+/**
+ * === DASHBOARD (doGet) ===
+ */
+function doGet() {
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+  const eventSheet = ss.getSheets().find(s => s.getSheetId() === EVENTS_SHEET_ID);
+  if (!eventSheet)
+    return HtmlService.createHtmlOutput("⚠️ Run syncCalendarEvents() first.");
+
+  const statusSheet = getStatusDB();
+  const eventData = eventSheet.getDataRange().getValues();
+  eventData.shift();
+  const statusData = statusSheet.getDataRange().getValues();
+  statusData.shift();
+
+  const merged = eventData.map(r => {
+    const [title, startISO, endISO, org, desc, link] = r;
+    const match = statusData.find(sr => sr[0] === title && sr[1] === startISO && sr[2] === endISO);
+    return {
+      title,
+      startISO,
+      endISO,
+      organizer: org,
+      description: desc,
+      link,
+      status: match ? match[3] : "Pending",
+      comment: match ? match[4] : "",
+      keyword: hasKeywordInEvent(title, desc)
+    };
+  });
+
+  const html = `
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8"/>
+<title>📅 Calendar Dashboard</title>
+<style>
+body { font-family:Arial,sans-serif; padding:0; margin:0; background:#f7f9fc; }
+h2 { text-align:center; margin-bottom:12px; }
+.top {
+  display:flex; flex-wrap:wrap; gap:10px; justify-content:center;
+  position:sticky; top:0; background:#f7f9fc; padding:12px;
+  border-bottom:1px solid #ddd; z-index:1000;
+}
+input,select,button { font-size:14px; padding:8px 10px; border-radius:4px; }
+button { cursor:pointer; border:none; background:#0d6efd; color:#fff; }
+button.ghost { background:transparent; border:1px solid #0d6efd; color:#0d6efd; }
+button.active { background:#0b5ed7; color:#fff; border-color:#0b5ed7; }
+table { width:100%; border-collapse:collapse; background:#fff; margin-top:10px; }
+th,td { border:1px solid #ddd; padding:8px; text-align:left; font-size:13px; vertical-align:top;}
+th { background:#0d6efd; color:white; position:sticky; top:52px; z-index:999; }
+.match td { background:#fff3cd; }
+.small { font-size:12px; color:#666; }
+.modal-overlay { position:fixed; inset:0; background:rgba(0,0,0,0.4); display:none; align-items:center; justify-content:center; z-index:9999; }
+.modal { background:#fff; padding:16px; width:480px; max-width:95%; border-radius:8px; box-shadow:0 6px 24px rgba(0,0,0,0.2); }
+.modal h3 { margin-top:0; }
+textarea { width:100%; min-height:120px; margin-top:6px; }
+.action-row { display:flex; gap:8px; justify-content:flex-end; margin-top:8px; }
+.center { text-align:center; }
+.info-inline { font-size:13px; color:#333; margin-top:6px; }
+</style>
+</head>
+<body>
+<h2>📅 Calendar Events Dashboard</h2>
+
+<div class="top">
+  <input id="search" placeholder="Search..." />
+  <label>From <input id="from" type="date"/></label>
+  <label>To <input id="to" type="date"/></label>
+  <label><input id="keywordOnly" type="checkbox"/> Keyword only</label>
+  <button onclick="applyFilters()">Apply</button>
+  <button class="ghost" onclick="resetFilters()">Reset</button>
+  <button id="prodBtn" class="ghost" onclick="toggleEnv('prod')">Prod</button>
+  <button id="nonprodBtn" class="ghost" onclick="toggleEnv('nonprod')">Non-Prod</button>
+  <button id="syncNowBtn" onclick="syncNow()">🔄 Sync Now</button>
+</div>
+
+<div id="info" class="small center" style="margin-top:6px;"></div>
+
+<table>
+<thead><tr><th>Event Details</th><th>Date / Time</th><th>Status</th><th>Comments</th><th>Actions</th></tr></thead>
+<tbody id="body"></tbody>
+</table>
+
+<!-- Modal for comment editing -->
+<div id="modalOverlay" class="modal-overlay">
+  <div class="modal" role="dialog" aria-modal="true">
+    <h3 id="modalTitle">Add Comment</h3>
+    <div id="modalMeta" class="small"></div>
+    <textarea id="modalText" placeholder="Add comment here..."></textarea>
+    <div class="action-row">
+      <button class="ghost" onclick="closeModal()">Cancel</button>
+      <button onclick="modalSave()">Save</button>
+    </div>
+  </div>
+</div>
+
+<script>
+const merged = ${JSON.stringify(merged)};
+let working = merged.map((m,i)=>Object.assign({},m,{__idx:i}));
+let currentEnv = null;
+
+/* --- Helpers --- */
+function parseDate(s){ return s ? new Date(s) : null; }
+function fmtDate(d,opt={month:'short',day:'numeric',year:'numeric'}){return d?new Date(d).toLocaleDateString('en-US',opt):'';}
+function escapeHtml(s){return s?String(s).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])):'';}
+function escapeAttr(s){return s?String(s).replace(/[&"\'<>]/g,c=>({'&':'&amp;','"':'&quot;',"'":'&#39;','<':'&lt;','>':'&gt;'}[c])):'';}
+
+/* --- Render List --- */
+function renderList(list){
+ const body=document.getElementById('body');
+ if(!list.length){body.innerHTML='<tr><td colspan=5 style="text-align:center;padding:12px;">No events</td></tr>'; return;}
+ body.innerHTML = list.map(e=>{
+   const s=parseDate(e.startISO), end=parseDate(e.endISO);
+   const dateLine=fmtDate(e.startISO)+' - '+fmtDate(e.endISO);
+   const timeLine=(s&&end)?'<br><span class="small">'+s.toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'})+' - '+end.toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'})+'</span>':'';
+   const cls=e.keyword?'match':'';
+   const btnLabel = e.comment ? 'Edit Comment' : 'Add Comment';
+   const openLink = e.link ? '<a href="'+escapeAttr(e.link)+'" target="_blank">Open</a>' : '';
+   return '<tr class="'+cls+'">'+
+     '<td><strong>'+escapeHtml(e.title)+'</strong><br><div class="small">'+escapeHtml(e.description||'')+'</div></td>'+
+     '<td>'+dateLine+timeLine+'</td>'+
+     '<td><select onchange="updateStatus('+e.__idx+',this.value)">'+
+       '<option '+(e.status==='Pending'?'selected':'')+'>Pending</option>'+
+       '<option '+(e.status==='Completed'?'selected':'')+'>Completed</option>'+
+       '<option '+(e.status==='Cancelled'?'selected':'')+'>Cancelled</option>'+
+     '</select></td>'+
+     '<td><button onclick="openCommentModal('+e.__idx+')">💬 '+btnLabel+'</button>'+
+       (e.comment?'<div class="small" style="margin-top:6px;max-width:320px;white-space:pre-wrap;">'+escapeHtml(e.comment)+'</div>':'')+
+       '</td>'+
+     '<td>'+openLink+'</td></tr>';
+ }).join('');
+}
+
+/* --- Pagination --- */
+const PAGE_SIZE = 50;
+let currentPage = 1;
+let currentList = [];
+
+function paginate(list) {
+  currentList = list;
+  const totalPages = Math.ceil(list.length / PAGE_SIZE);
+  if (currentPage > totalPages) currentPage = totalPages || 1;
+  const start = (currentPage - 1) * PAGE_SIZE;
+  const pageData = list.slice(start, start + PAGE_SIZE);
+  renderPageControls(totalPages);
+  renderList(pageData);
+}
+
+function renderPageControls(totalPages) {
+  const info = document.getElementById('info');
+  const controls = totalPages > 1
+    ? \`<div style="margin-top:6px;">
+         <button class="ghost" \${currentPage<=1?'disabled':''} onclick="prevPage()">⬅ Prev</button>
+         <span style="margin:0 10px;">Page \${currentPage} of \${totalPages}</span>
+         <button class="ghost" \${currentPage>=totalPages?'disabled':''} onclick="nextPage()">Next ➡</button>
+       </div>\`
+    : '';
+  info.innerHTML = 'Showing '+currentList.length+' events total' + controls;
+}
+
+function nextPage(){
+  const totalPages = Math.ceil(currentList.length / PAGE_SIZE);
+  if(currentPage < totalPages){
+    currentPage++;
+    paginate(currentList);
+  }
+}
+
+function prevPage(){
+  if(currentPage > 1){
+    currentPage--;
+    paginate(currentList);
+  }
+}
+
+/* --- Status Update --- */
+function updateStatus(idx,val){
+  working[idx].status = val;
+  google.script.run.withFailureHandler(err=>{
+    alert('Failed to save status: '+(err && err.message ? err.message : err));
+  }).saveStatusComment(working[idx].title, working[idx].startISO, working[idx].endISO, working[idx].status || 'Pending', working[idx].comment || '');
+}
+
+/* --- Modal Comment Editor --- */
+let currentModalIdx = null;
+function openCommentModal(idx){
+  currentModalIdx = idx;
+  const item = working[idx];
+  document.getElementById('modalTitle').textContent = (item.comment ? 'Edit Comment' : 'Add Comment');
+  const meta = item.title + (item.startISO ? ' — ' + fmtDate(item.startISO) : '');
+  document.getElementById('modalMeta').textContent = meta;
+  document.getElementById('modalText').value = item.comment || '';
+  document.getElementById('modalOverlay').style.display = 'flex';
+  document.getElementById('modalText').focus();
+}
+function closeModal(){
+  currentModalIdx = null;
+  document.getElementById('modalOverlay').style.display = 'none';
+}
+function modalSave(){
+  if(currentModalIdx === null) return closeModal();
+  const txt = document.getElementById('modalText').value;
+  const item = working[currentModalIdx];
+  item.comment = txt;
+  google.script.run.withSuccessHandler(()=> {
+    paginate(currentFiltered());
+    closeModal();
+  }).withFailureHandler(err=>{
+    alert('Failed to save comment: '+(err && err.message ? err.message : err));
+  }).saveStatusComment(item.title, item.startISO, item.endISO, item.status || 'Pending', item.comment || '');
+}
+
+/* --- Environment Filter --- */
+function toggleEnv(type){
+  if(currentEnv === type){
+    currentEnv = null;
+  } else {
+    currentEnv = type;
+  }
+  document.getElementById('prodBtn').classList.toggle('active', currentEnv==='prod');
+  document.getElementById('nonprodBtn').classList.toggle('active', currentEnv==='nonprod');
+  applyFilters();
+}
+
+/* --- Filtering --- */
+function dateFromInput(){
+  const v = document.getElementById('from').value; return v ? new Date(v+'T00:00:00') : null;
+}
+function dateToInput(){
+  const v = document.getElementById('to').value; return v ? new Date(v+'T23:59:59') : null;
+}
+
+function currentFiltered(){
+  const q=document.getElementById('search').value.toLowerCase();
+  const from = dateFromInput();
+  const to = dateToInput();
+  const keywordOnly=document.getElementById('keywordOnly').checked;
+
+  return working.filter(e=>{
+    const title=(e.title||'').toLowerCase();
+    const desc=(e.description||'').toLowerCase();
+    const comment=(e.comment||'').toLowerCase();
+    const s=parseDate(e.startISO);
+    const end=parseDate(e.endISO);
+
+    const mSearch = !q || title.includes(q) || desc.includes(q) || comment.includes(q);
+    const mKey = !keywordOnly || e.keyword;
+
+    let mEnv = true;
+    if(currentEnv==='prod'){
+      const prodWords=['prod','prd','production'];
+      mEnv = prodWords.some(w=>title.includes(w)||desc.includes(w));
+    } else if(currentEnv==='nonprod'){
+      const nonWords=['nonprod','nonprd','non-prod','non-prd','nonproduction','non-production'];
+      mEnv = nonWords.some(w=>title.includes(w)||desc.includes(w));
+    }
+
+    const mDate = (!from || (s && s >= from)) && (!to || (end && end <= to));
+
+    return mSearch && mKey && mEnv && mDate;
+  });
+}
+
+function applyFilters(){
+  currentPage = 1;
+  paginate(currentFiltered());
+}
+
+function resetFilters(){
+  document.getElementById('search').value='';
+  document.getElementById('from').value='';
+  document.getElementById('to').value='';
+  document.getElementById('keywordOnly').checked=false;
+  currentEnv=null;
+  document.getElementById('prodBtn').classList.remove('active');
+  document.getElementById('nonprodBtn').classList.remove('active');
+  currentPage = 1;
+  paginate(working);
+}
+
+/* --- Sync Calendar --- */
+function syncNow(){
+  const btn=document.getElementById('syncNowBtn');
+  btn.disabled=true; btn.textContent='⏳ Syncing...';
+  google.script.run.withSuccessHandler(count=>{
+    alert('Synced '+count+' events successfully!');
+    location.reload();  // ✅ fix blank page after sync
+  }).withFailureHandler(err=>{
+    alert('Sync failed: '+(err && err.message ? err.message : err));
+    btn.disabled=false; btn.textContent='🔄 Sync Now';
+  }).syncCalendarEvents();
+}
+
+/* --- Init --- */
+document.addEventListener('DOMContentLoaded',()=>{paginate(working);});
+</script>
+</body>
+</html>
+  `;
+  return HtmlService.createHtmlOutput(html).setTitle("Calendar Dashboard");
+}

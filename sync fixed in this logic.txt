@@ -1,0 +1,261 @@
+/*****************************************************
+ * Google Calendar Dashboard (v4.6)
+ * Features:
+ *  - Sync events to Sheet
+ *  - Date range + keyword filter
+ *  - Persistent status/comments
+ *  - Add/Edit Comment dialog
+ *****************************************************/
+
+// 📘 CONFIGURATION
+const SPREADSHEET_ID = "YOUR_SPREADSHEET_ID_HERE"; // TODO: Replace this
+const MAIN_SHEET_ID = 0;
+const STATUS_SHEET_NAME = "StatusDB";
+
+// 🗓️ Build Google Calendar event URL
+function buildGoogleEventUrl(eventId) {
+  return `https://calendar.google.com/calendar/u/0/r/eventedit/${eventId}`;
+}
+
+// 🧠 Get or create StatusDB sheet
+function getStatusSheet() {
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+  let sheet = ss.getSheetByName(STATUS_SHEET_NAME);
+  if (!sheet) sheet = ss.insertSheet(STATUS_SHEET_NAME);
+  return sheet;
+}
+
+// 🗂️ Sync events from Calendar → Sheet
+function syncCalendarEvents() {
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+  const sheet = ss.getSheets()[0];
+  sheet.clearContents();
+
+  const cal = CalendarApp.getDefaultCalendar();
+  const now = new Date();
+  const future = new Date(now.getFullYear() + 1, now.getMonth(), now.getDate());
+  const past = new Date(now.getFullYear() - 1, now.getMonth(), now.getDate());
+  const events = cal.getEvents(past, future);
+
+  const data = [["Event ID", "Title", "Description", "Start", "End", "Link"]];
+  events.forEach(e => {
+    const id = e.getId();
+    const title = e.getTitle();
+    const desc = e.getDescription() || "";
+    const start = e.getStartTime();
+    const end = e.getEndTime();
+    const link = buildGoogleEventUrl(id.split("@")[0]);
+    data.push([id, title, desc, start, end, link]);
+  });
+  sheet.getRange(1, 1, data.length, data[0].length).setValues(data);
+  return "Synced " + (data.length - 1) + " events.";
+}
+
+// 📤 Return data for dashboard
+function getCalendarData() {
+  const ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+  const sheet = ss.getSheets()[0];
+  const data = sheet.getDataRange().getValues().slice(1);
+
+  const statusSheet = getStatusSheet();
+  const statusData = statusSheet.getDataRange().getValues();
+  const statusMap = {};
+  statusData.forEach(([id, status, comment]) => {
+    if (id) statusMap[id] = { status, comment };
+  });
+
+  return data.map(row => {
+    const [id, title, desc, start, end, link] = row;
+    const s = statusMap[id]?.status || "Pending";
+    const c = statusMap[id]?.comment || "";
+    return {
+      eventId: id,
+      title,
+      desc,
+      startISO: start instanceof Date ? start.toISOString() : start,
+      endISO: end instanceof Date ? end.toISOString() : end,
+      link,
+      status: s,
+      comment: c,
+    };
+  });
+}
+
+// 💾 Save updated status/comment
+function updateStatus(eventId, status, comment) {
+  const sheet = getStatusSheet();
+  const data = sheet.getDataRange().getValues();
+  let found = false;
+  for (let i = 0; i < data.length; i++) {
+    if (data[i][0] === eventId) {
+      sheet.getRange(i + 1, 2).setValue(status);
+      sheet.getRange(i + 1, 3).setValue(comment);
+      found = true;
+      break;
+    }
+  }
+  if (!found) sheet.appendRow([eventId, status, comment]);
+  return true;
+}
+
+// 🌐 Web Dashboard
+function doGet() {
+  const html = `
+<!DOCTYPE html>
+<html>
+<head>
+  <base target="_top">
+  <style>
+    body { font-family: 'Segoe UI', sans-serif; margin: 20px; }
+    h2 { text-align:center; }
+    table { width:100%; border-collapse:collapse; margin-top:10px; }
+    th, td { border:1px solid #ddd; padding:8px; text-align:left; }
+    th { background:#444; color:#fff; }
+    tr:nth-child(even){background:#f9f9f9;}
+    button { padding:6px 10px; border:none; border-radius:5px; cursor:pointer; }
+    #syncNowBtn { background:#1976d2; color:white; }
+    .filter-bar { margin:10px 0; display:flex; gap:10px; align-items:center; }
+    dialog { border:none; border-radius:8px; padding:20px; width:400px; }
+  </style>
+</head>
+<body>
+  <h2>📅 Google Calendar Dashboard</h2>
+  <div class="filter-bar">
+    <input type="text" id="search" placeholder="Search events..." oninput="applyFilters()">
+    <label>Start:</label><input type="date" id="startDate" onchange="applyFilters()">
+    <label>End:</label><input type="date" id="endDate" onchange="applyFilters()">
+    <button id="syncNowBtn" onclick="syncNow()">🔄 Sync Now</button>
+  </div>
+  <div id="eventCount"></div>
+  <table id="eventTable">
+    <thead>
+      <tr>
+        <th>Event Details</th>
+        <th>Date/Time</th>
+        <th>Status</th>
+        <th>Comments</th>
+        <th>Actions</th>
+      </tr>
+    </thead>
+    <tbody></tbody>
+  </table>
+
+  <dialog id="commentDialog">
+    <h3 id="dialogTitle"></h3>
+    <textarea id="commentText" rows="4" style="width:100%;"></textarea>
+    <div style="margin-top:10px;text-align:right">
+      <button onclick="saveComment()">💾 Save</button>
+      <button onclick="closeDialog()">❌ Cancel</button>
+    </div>
+  </dialog>
+
+  <script>
+    let merged = [];
+    let currentEditingEvent = null;
+
+    function loadEvents() {
+      google.script.run.withSuccessHandler(data => {
+        merged = data;
+        renderList(merged);
+      }).getCalendarData();
+    }
+
+    function renderList(list) {
+      const tbody = document.querySelector("#eventTable tbody");
+      tbody.innerHTML = "";
+      document.getElementById("eventCount").innerText = list.length + " records found";
+      list.forEach(e => {
+        const tr = document.createElement("tr");
+        const start = new Date(e.startISO);
+        const end = new Date(e.endISO);
+        tr.innerHTML = \`
+          <td>\${e.title}<br><small>\${e.desc || ''}</small></td>
+          <td>\${start.toDateString()} - \${end.toDateString()}<br><small>Time: \${start.toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'})}</small></td>
+          <td>
+            <select onchange="updateStatus(this.value, '\${e.eventId}')">
+              <option \${e.status=='Pending'?'selected':''}>Pending</option>
+              <option \${e.status=='Completed'?'selected':''}>Completed</option>
+              <option \${e.status=='Cancelled'?'selected':''}>Cancelled</option>
+            </select>
+          </td>
+          <td>
+            <button onclick="openCommentDialog('\${e.eventId}')">\${e.comment && e.comment.trim()!==''?'Edit Comment':'Add Comment'}</button>
+          </td>
+          <td><a href="\${e.link}" target="_blank">View</a></td>
+        \`;
+        tbody.appendChild(tr);
+      });
+    }
+
+    function updateStatus(newStatus, eventId) {
+      const evt = merged.find(x => x.eventId === eventId);
+      evt.status = newStatus;
+      google.script.run.withSuccessHandler(() => {
+        console.log("Status updated for " + eventId);
+      }).updateStatus(eventId, newStatus, evt.comment || "");
+    }
+
+    function applyFilters() {
+      const search = document.getElementById('search').value.toLowerCase();
+      const startFilter = document.getElementById('startDate').value;
+      const endFilter = document.getElementById('endDate').value;
+
+      const start = startFilter ? new Date(startFilter) : null;
+      const end = endFilter ? new Date(endFilter) : null;
+
+      const filtered = merged.filter(e => {
+        const eventStart = new Date(e.startISO);
+        const eventEnd = new Date(e.endISO);
+        const textMatch = e.title.toLowerCase().includes(search) || (e.desc || '').toLowerCase().includes(search);
+        const dateMatch = (!start || eventEnd >= start) && (!end || eventStart <= end);
+        return textMatch && dateMatch;
+      });
+
+      renderList(filtered);
+    }
+
+    function syncNow() {
+      const btn = document.querySelector('#syncNowBtn');
+      btn.disabled = true;
+      btn.innerText = 'Syncing...';
+      google.script.run
+        .withSuccessHandler(() => {
+          btn.innerText = 'Sync Complete ✅';
+          btn.disabled = false;
+          loadEvents();
+        })
+        .withFailureHandler(err => {
+          btn.innerText = 'Sync Failed ❌';
+          btn.disabled = false;
+          alert('Error syncing: ' + err.message);
+        })
+        .syncCalendarEvents();
+    }
+
+    function openCommentDialog(eventId) {
+      currentEditingEvent = merged.find(x => x.eventId === eventId);
+      const dialog = document.getElementById('commentDialog');
+      document.getElementById('dialogTitle').innerText = currentEditingEvent.title;
+      document.getElementById('commentText').value = currentEditingEvent.comment || '';
+      dialog.showModal();
+    }
+
+    function closeDialog() {
+      document.getElementById('commentDialog').close();
+    }
+
+    function saveComment() {
+      const text = document.getElementById('commentText').value;
+      currentEditingEvent.comment = text;
+      google.script.run.withSuccessHandler(() => {
+        closeDialog();
+        loadEvents();
+      }).updateStatus(currentEditingEvent.eventId, currentEditingEvent.status, text);
+    }
+
+    window.onload = loadEvents;
+  </script>
+</body>
+</html>`;
+  return HtmlService.createHtmlOutput(html).setTitle("Calendar Dashboard");
+}
